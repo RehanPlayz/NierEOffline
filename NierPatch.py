@@ -15,8 +15,81 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 # Version info
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 __author__ = "RehanPlayz"
+
+
+def get_tool_directory() -> Path:
+    """Return the directory containing this script or frozen executable."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def resolve_search_directory(directory: Optional[Path] = None) -> Path:
+    """
+    Resolve where to look for game executables.
+
+    Prefer an explicit --directory. Otherwise use the current working directory
+    if it already contains game files; fall back to the tool's own directory
+    (important when double-clicking a prebuilt exe from Explorer).
+    """
+    if directory is not None:
+        return directory.expanduser().resolve()
+
+    cwd = Path.cwd()
+    tool_dir = get_tool_directory()
+
+    if any((cwd / name).is_file() for name in PatchConfig.EXECUTABLES):
+        return cwd
+    if tool_dir != cwd and any((tool_dir / name).is_file() for name in PatchConfig.EXECUTABLES):
+        return tool_dir
+    return cwd
+
+
+def format_write_error(file_path: Path, error: Exception) -> str:
+    """Turn permission / sharing errors into actionable guidance."""
+    errno = getattr(error, "errno", None)
+    winerror = getattr(error, "winerror", None)
+    message = str(error).lower()
+
+    in_use = (
+        winerror == 32
+        or "being used by another process" in message
+        or "used by another process" in message
+    )
+    permission_denied = isinstance(error, PermissionError) or errno == 13
+
+    if in_use:
+        return (
+            f"Cannot write to {file_path.name}: the file is in use. "
+            "Close NieR: Automata and its launcher completely, then try again."
+        )
+    if permission_denied:
+        return (
+            f"Cannot write to {file_path.name}: permission denied. "
+            "Close NieR: Automata completely. On Windows you may also need to "
+            "run this tool as administrator."
+        )
+    return f"Failed to modify {file_path.name}: {error}"
+
+
+def pause_if_needed() -> None:
+    """Keep the console open after a double-clicked Windows executable exits."""
+    if not getattr(sys, "frozen", False):
+        return
+    if os.name != "nt":
+        return
+    try:
+        if not sys.stdin or not sys.stdin.isatty():
+            return
+    except Exception:
+        return
+    try:
+        input("\nPress Enter to exit...")
+    except EOFError:
+        pass
+
 
 class PatchConfig:
     """Configuration for patching different NieR: Automata executables."""
@@ -76,7 +149,7 @@ class NieRPatcher:
                 shutil.copy2(file_path, backup_path)
                 self.log(f"Backup created: {backup_path}", force=True)
             except Exception as e:
-                raise PatchError(f"Failed to create backup: {e}")
+                raise PatchError(format_write_error(file_path, e))
         else:
             self.log(f"[DRY RUN] Would create backup: {backup_path}")
         
@@ -130,10 +203,13 @@ class NieRPatcher:
             
             if not self.dry_run:
                 # Apply the patch
-                with open(file_path, 'r+b') as f:
-                    with mmap.mmap(f.fileno(), 0) as mm:
-                        mm.seek(offset)
-                        mm.write(self.config.NEW_BYTES)
+                try:
+                    with open(file_path, 'r+b') as f:
+                        with mmap.mmap(f.fileno(), 0) as mm:
+                            mm.seek(offset)
+                            mm.write(self.config.NEW_BYTES)
+                except OSError as e:
+                    raise PatchError(format_write_error(file_path, e))
                 
                 # Verify the patch was applied correctly
                 if self.check_patch_status(file_path, offset) == "patched":
@@ -149,7 +225,7 @@ class NieRPatcher:
             if isinstance(e, PatchError):
                 raise
             else:
-                raise PatchError(f"Failed to patch {file_path.name}: {e}")
+                raise PatchError(format_write_error(file_path, e))
     
     def restore_backup(self, file_path: Path) -> bool:
         """Restore a file from its backup."""
@@ -167,13 +243,13 @@ class NieRPatcher:
                 self.log(f"[DRY RUN] Would restore {file_path.name} from backup")
             return True
         except Exception as e:
-            self.error(f"Failed to restore backup: {e}")
+            self.error(format_write_error(file_path, e))
             return False
     
     def find_executables(self, directory: Path = None) -> Dict[str, Path]:
         """Find NieR: Automata executables in the specified directory."""
-        if directory is None:
-            directory = Path.cwd()
+        directory = resolve_search_directory(directory)
+        self.log(f"Searching for executables in: {directory}")
         
         found_exes = {}
         for exe_name in self.config.EXECUTABLES.keys():
@@ -186,13 +262,16 @@ class NieRPatcher:
     
     def patch_all(self, directory: Path = None, target_exe: str = None) -> bool:
         """Patch all found executables or a specific target."""
-        if directory is None:
-            directory = Path.cwd()
-        
+        directory = resolve_search_directory(directory)
         found_exes = self.find_executables(directory)
         
         if not found_exes:
-            self.error("No NieR: Automata executables found in the current directory")
+            self.error(
+                "No NieR: Automata executables found. "
+                f"Looked in: {directory}. "
+                "Place this tool in the game folder, run it from there, "
+                "or pass --directory."
+            )
             self.log("Expected files: " + ", ".join(self.config.EXECUTABLES.keys()))
             return False
         
@@ -251,7 +330,8 @@ Credits: Lance McDonald (@manfightdragon) for the original discovery
     parser.add_argument("--target", metavar="EXECUTABLE",
                        help="Target specific executable to patch")
     parser.add_argument("--directory", metavar="DIR", type=Path,
-                       help="Directory containing the executables (default: current)")
+                       help="Directory containing the executables "
+                            "(default: current directory, then the tool folder)")
     parser.add_argument("--restore", action="store_true",
                        help="Restore executables from backup files")
     parser.add_argument("--status", action="store_true",
@@ -268,7 +348,10 @@ Credits: Lance McDonald (@manfightdragon) for the original discovery
             # Check status of all found executables
             found_exes = patcher.find_executables(args.directory)
             if not found_exes:
-                patcher.error("No NieR: Automata executables found")
+                search_dir = resolve_search_directory(args.directory)
+                patcher.error(
+                    f"No NieR: Automata executables found. Looked in: {search_dir}"
+                )
                 return 1
             
             print("Patch Status:")
@@ -283,7 +366,10 @@ Credits: Lance McDonald (@manfightdragon) for the original discovery
             # Restore from backups
             found_exes = patcher.find_executables(args.directory)
             if not found_exes:
-                patcher.error("No NieR: Automata executables found")
+                search_dir = resolve_search_directory(args.directory)
+                patcher.error(
+                    f"No NieR: Automata executables found. Looked in: {search_dir}"
+                )
                 return 1
             
             success_count = 0
@@ -311,4 +397,9 @@ Credits: Lance McDonald (@manfightdragon) for the original discovery
     return 0
 
 if __name__ == "__main__":
-    sys.exit(main())
+    exit_code = 1
+    try:
+        exit_code = main() or 0
+    finally:
+        pause_if_needed()
+    sys.exit(exit_code)

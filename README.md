@@ -61,7 +61,7 @@ python NierPatch.py [OPTIONS]
 | `-v, --verbose` | Enable detailed output |
 | `--dry-run` | Preview changes without applying them |
 | `--target EXECUTABLE` | Patch only the specified executable |
-| `--directory DIR` | Specify game directory (default: current) |
+| `--directory DIR` | Specify game directory (default: current dir, then tool folder) |
 | `--restore` | Restore from backup files |
 | `--status` | Check patch status of executables |
 | `--version` | Show version information |
@@ -136,12 +136,17 @@ Before any modification, the tool creates backup files:
 
 ### Common Issues
 
-**"Permission denied" error**
-- Run as administrator (Windows) or with `sudo` (Linux/macOS)
-- Close NieR: Automata before patching
+**"Permission denied" / file in use**
+- Close NieR: Automata and its launcher completely before patching
+- Run as administrator (Windows) or with `sudo` (Linux/macOS) if the game folder is protected
 
-**"File not found" error**
-- Ensure you're in the correct game directory
+**Console window closes immediately (Windows exe)**
+- Use a recent build: the prebuilt executable waits for Enter before exiting
+- Or run from a terminal: `NierPatch.exe --status`
+
+**"File not found" / no executables found**
+- Place the tool in the NieR: Automata game directory, or pass `--directory`
+- The tool checks the current directory first, then the folder next to itself
 - Verify NieR: Automata is properly installed
 
 **"Original bytes do not match" error**
