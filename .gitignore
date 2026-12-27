@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Nuitka / PyInstaller build outputs
+*.build/
+*.dist/
+*.onefile-build/
+build/
+dist/
+*.spec
+NierPatch.exe
+NierPatch-Windows.exe
+NierPatch-Linux
+NierPatch-macOS
+
+# Game backups & test artifacts
+*.bak
+*.bak.*.tmp
+SHA256SUMS.txt
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
