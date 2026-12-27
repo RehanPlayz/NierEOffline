@@ -1,240 +1,204 @@
 # NieR: Automata Offline Patch Tool
 
-A Python tool to patch NieR: Automata's executable files to enable **Ending E** while offline.
+A lightweight, dependency-free Python tool that patches NieR: Automata's executables so you can complete **Ending E** offline.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Python 3.6+](https://img.shields.io/badge/python-3.6+-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
 
-## 🎮 What This Does
+## What This Does
 
-NieR: Automata's true ending (Ending E) normally requires an online connection to display messages from other players. This tool patches the game executable to bypass that requirement, allowing you to experience the complete ending offline.
+NieR: Automata's true ending (Ending E) normally checks for an online connection to fetch messages from other players. This tool patches that connectivity check so the sequence can proceed completely offline.
 
-## ✨ Features
+## Features
 
-- **Automatic Detection**: Finds and patches both DirectX 11 and DirectX 12 versions
-- **Safe Patching**: Creates automatic backups before making any changes
-- **Flexible Options**: Command-line interface with multiple operation modes
-- **Dry Run Mode**: Preview changes without actually modifying files
-- **Restore Function**: Easy restoration from backup files
-- **Cross-Platform**: Works on Windows, macOS, and Linux
+- **Dual Executable Support**: Patches both `NieRAutomata.exe` (DirectX 12) and `NieRAutomataCompat.exe` (DirectX 11 compatibility).
+- **Automatic Directory Detection**: Searches the current directory, the tool's own folder (even under Windows "Run as administrator"), and installed Steam libraries (`libraryfolders.vdf` on Windows and Linux / Steam Deck).
+- **Windows Double-Click Interactive Menu**: Double-clicking `NierPatch-Windows.exe` opens a clean interactive menu with live status instead of flashing and closing.
+- **Safety & Diagnostics**: Validates PE64 headers, detects SteamStub DRM (`.bind` section), creates atomic `.bak` backups, verifies writes, and warns on stale or corrupted backups.
+- **Validated Restore**: Restores executables from `.bak` backups even if the original `.exe` was deleted.
+- **Zero External Dependencies**: Single-file script using only the Python 3.8+ standard library.
 
-## 📋 Supported Executables
+## Supported Executables
 
-| File | Version | Offset |
-|------|---------|--------|
+| File | Version | File Offset |
+|---|---|---|
 | `NieRAutomata.exe` | DirectX 12 | `0x8B6000` |
 | `NieRAutomataCompat.exe` | DirectX 11 Compatibility | `0x8AD800` |
 
-## 🚀 Quick Start
+> **Game Version & SteamStub DRM Note:**
+> - These hardcoded offsets target the **2021 Steam / PC build** (`v1.02`).
+> - On unmodified Steam `v1.02` installs, `NieRAutomata.exe` is wrapped in Valve's **SteamStub** DRM (a `.bind` PE section that encrypts code on disk). Static byte patching requires unpacking the executable with [Steamless](https://github.com/atom0s/Steamless) first. If SteamStub is detected, this tool safely refuses to modify the file and alerts you.
+> - The **November 2026 Steam update** is currently **untested** and will be verified later. If its offsets differ from the 2021 build, the tool safely refuses to patch and leaves your files untouched.
 
-### Method 1: Using Python Script (Recommended)
+## Quick Start
 
-1. **Download the script** to your NieR: Automata game directory
-2. **Run the patcher**:
+### Option 1: Prebuilt Executable (Recommended for Windows)
+
+1. Download the binary for your OS from the [Releases](https://github.com/RehanPlayz/NierEOffline/releases) page:
+   - Windows: `NierPatch-Windows.exe`
+   - Linux: `NierPatch-Linux`
+   - macOS: `NierPatch-macOS`
+   - Optional: verify integrity against `SHA256SUMS.txt`.
+2. **Windows**: Double-click `NierPatch-Windows.exe` (either from anywhere to auto-detect your Steam install, or placed inside your NieR: Automata folder). An interactive menu will display the detected game directory, live patch status, and options to **Patch**, **Restore**, **Refresh status**, or **Change directory**.
+3. **Linux / macOS**:
    ```bash
-   python NierPatch.py
+   chmod +x NierPatch-Linux
+   ./NierPatch-Linux
    ```
 
-That's it! The tool will automatically:
-- Find your game executables
-- Create backups
-- Apply the necessary patches
-- Verify the changes
+> **Windows SmartScreen / Antivirus Note:** Because `NierPatch-Windows.exe` is an unsigned single-file Nuitka executable that edits `.exe` files, Windows Defender or SmartScreen may flag a false positive. You can verify the binary against `SHA256SUMS.txt`, inspect the source code, or run `NierPatch.py` directly with Python.
 
-### Method 2: Using Prebuilt Executable
+### Option 2: Run the Python Script Directly
 
-1. Download the compiled `NierPatch.exe`
-2. Place it in your NieR: Automata game directory
-3. Run the executable
-4. Follow the on-screen instructions
+Requires **Python 3.8+** (no `pip install` needed):
 
-## 🛠️ Advanced Usage
+```bash
+python NierPatch.py
+```
 
-### Command Line Options
+By default, running with no arguments searches in order:
+1. Current working directory
+2. Folder containing `NierPatch.py` / `NierPatch-Windows.exe`
+3. Steam libraries (`SteamPath` registry + `libraryfolders.vdf` on Windows; standard Steam / Steam Deck paths + `libraryfolders.vdf` on Linux)
+
+## Command-Line Usage
 
 ```bash
 python NierPatch.py [OPTIONS]
 ```
 
 | Option | Description |
-|--------|-------------|
-| `-v, --verbose` | Enable detailed output |
-| `--dry-run` | Preview changes without applying them |
-| `--target EXECUTABLE` | Patch only the specified executable |
-| `--directory DIR` | Specify game directory (default: current) |
-| `--restore` | Restore from backup files |
-| `--status` | Check patch status of executables |
-| `--version` | Show version information |
+|---|---|
+| `-d, --directory DIR` | Directory containing the game executables (overrides auto-detection) |
+| `--target EXECUTABLE` | Operate on a single executable (case-insensitive; works with patching, `--status`, and `--restore`) |
+| `--status` | Check patch and backup status without modifying files *(mutually exclusive with `--restore` and `-i`)* |
+| `--restore` | Restore executable(s) from `.bak` backup files *(mutually exclusive with `--status` and `-i`)* |
+| `-i, --interactive` | Launch the interactive menu *(mutually exclusive with `--status` and `--restore`)* |
+| `--dry-run` | Preview all planned actions without modifying any files |
+| `-v, --verbose` | Print detailed diagnostic output |
+| `--no-pause` | Exit immediately without waiting for Enter (useful for scripting on Windows) |
+| `--version` | Show tool version and exit |
 
 ### Examples
 
 ```bash
-# Check patch status
+# Auto-detect and patch all found executables
+python NierPatch.py
+
+# Check current patch & backup status
 python NierPatch.py --status
 
-# Preview changes without applying
-python NierPatch.py --dry-run --verbose
+# Preview what patching would do without modifying files
+python NierPatch.py --dry-run
 
-# Patch only DirectX 12 version
+# Patch only the DirectX 12 executable
 python NierPatch.py --target NieRAutomata.exe
 
-# Restore original files from backup
-python NierPatch.py --restore
+# Restore only the DirectX 11 compatibility executable from backup
+python NierPatch.py --restore --target NieRAutomataCompat.exe
 
-# Patch files in a different directory
-python NierPatch.py --directory "C:\Games\NieR Automata"
+# Target a specific game directory
+python NierPatch.py -d "C:\Games\NieR Automata"
+
+# Launch the interactive menu from a terminal
+python NierPatch.py --interactive
 ```
 
-### Status Output
+## Safety Features
 
-The `--status` command shows the current state of your executables:
+- **PE64 Validation**: Verifies `MZ` / `PE\0\0` / PE32+ (`0x20B`) headers before reading or writing offsets.
+- **SteamStub Detection**: Inspects PE section headers for `.bind` so packed Steam `v1.02` binaries produce a clear diagnostic instead of a generic mismatch error.
+- **Atomic Backups**: Creates `NieRAutomata.exe.bak` and `NieRAutomataCompat.exe.bak` atomically (via a temporary file + replace) before modifying any executable, and warns if an existing backup is corrupted or appears stale.
+- **Validated Restore**: Checks that `.bak` files are valid PE64 binaries before restoring, and can restore an executable even if the `.exe` itself was deleted.
+- **Idempotent Patching**: Detects already-patched files and verifies bytes immediately after writing.
 
-```
-Patch Status:
---------------------------------------------------
-✅ NieRAutomata.exe: PATCHED
-❌ NieRAutomataCompat.exe: UNPATCHED
-```
+## Troubleshooting
 
-- ✅ **PATCHED**: Ready for offline Ending E
-- ❌ **UNPATCHED**: Original, requires online connection
-- ⚠️ **UNKNOWN**: Unexpected bytes found (proceed with caution)
-- 💥 **INVALID_OFFSET**: File structure doesn't match expected format
+**Executable appears packed with SteamStub DRM (`.bind` section detected)**
+1. Download [Steamless](https://github.com/atom0s/Steamless/releases).
+2. Extract and run Steamless, then select `NieRAutomata.exe` to unpack it (this creates `NieRAutomata.exe.unpacked.exe` in the same folder).
+3. Back up or move the original `NieRAutomata.exe`, then rename `NieRAutomata.exe.unpacked.exe` to `NieRAutomata.exe`.
+4. Run this patcher again to apply the offline Ending E patch.
 
-## 🔧 Requirements
+**Unexpected bytes at offset `0x8B6000` / `0x8AD800`**
+- Your executable does not match the expected 2021 PC build (for example, an untested newer Steam update such as the November 2026 build, or an already-modified binary). The tool intentionally aborts without changing your files.
 
-- **Python 3.6+** (for running the script)
-- **NieR: Automata** installed on your system
-- **Write permissions** to the game directory
+**File is in use / Permission denied**
+- Close NieR: Automata (and Steam / any mod launchers) completely before patching or restoring.
+- Check that the executable is not marked read-only and is not temporarily locked by antivirus software.
+- If the game is installed in a protected folder such as `C:\Program Files (x86)\...`, run the tool as Administrator (Windows) or with appropriate permissions (Linux/macOS).
 
-### Python Dependencies
+**No NieR: Automata executables found**
+- Pass the game folder explicitly with `-d` / `--directory "path/to/NieRAutomata"`, or place the tool inside the game directory.
 
-The script uses only built-in Python libraries:
-- `mmap` - Memory-mapped file access
-- `os` / `pathlib` - File system operations
-- `shutil` - File copying and backup
-- `argparse` - Command-line interface
+**Manual Restoration**
+- Prefer the built-in restore command:
+  ```bash
+  python NierPatch.py --restore
+  ```
+- Or restore manually on Windows (`cmd.exe`):
+  ```cmd
+  copy /Y NieRAutomata.exe.bak NieRAutomata.exe
+  copy /Y NieRAutomataCompat.exe.bak NieRAutomataCompat.exe
+  ```
+- Or on Linux / macOS:
+  ```bash
+  cp NieRAutomata.exe.bak NieRAutomata.exe
+  cp NieRAutomataCompat.exe.bak NieRAutomataCompat.exe
+  ```
 
-## 🔒 Safety Features
+## Technical Details
 
-### Automatic Backups
-Before any modification, the tool creates backup files:
-- `NieRAutomata.exe.bak`
-- `NieRAutomataCompat.exe.bak`
+### Patch Bytes
 
-### Verification Checks
-- Confirms original bytes before patching
-- Verifies patch application after modification
-- Detects already-patched files to prevent double-patching
+The patch overwrites the beginning of the online-check function so it unconditionally returns `1` (`true`):
 
-### Error Handling
-- Graceful handling of permission errors
-- Clear error messages for troubleshooting
-- Safe restoration from backups
-
-## 🚨 Troubleshooting
-
-### Common Issues
-
-**"Permission denied" error**
-- Run as administrator (Windows) or with `sudo` (Linux/macOS)
-- Close NieR: Automata before patching
-
-**"File not found" error**
-- Ensure you're in the correct game directory
-- Verify NieR: Automata is properly installed
-
-**"Original bytes do not match" error**
-- Your game version might be different than expected
-- Try updating to the latest game version
-- Use `--status` to check current file state
-
-**Patch appears successful but ending still requires internet**
-- Restart the game completely
-- Verify patch status with `--status` command
-- Ensure you patched the correct executable version
-
-### Manual Restoration
-
-If something goes wrong, you can manually restore:
-
-```bash
-# Restore from backup
-copy NieRAutomata.exe.bak NieRAutomata.exe
-copy NieRAutomataCompat.exe.bak NieRAutomataCompat.exe
-```
-
-Or use the built-in restore function:
-```bash
-python NierPatch.py --restore
-```
-
-## 📖 Technical Details
-
-### What the Patch Does
-
-The patch modifies a single assembly instruction:
-
-| Original | Patched | Effect |
-|----------|---------|--------|
-| `33 C0 83` | `B0 01 C3` | Changes function return value from 0 to 1 |
-
-This simple change tricks the game into thinking it has received online messages, allowing Ending E to proceed offline.
+| State | Bytes | x86-64 Disassembly / Meaning |
+|---|---|---|
+| Original | `33 C0 83` | `xor eax, eax` (`33 C0`) followed by the first opcode byte (`83`) of the next instruction |
+| Patched | `B0 01 C3` | `mov al, 1` (`B0 01`); `ret` (`C3`) — returns `true` immediately |
 
 ### File Offsets
 
-The patch locations were determined through reverse engineering:
-- **NieRAutomata.exe**: Offset `0x8B6000`
-- **NieRAutomataCompat.exe**: Offset `0x8AD800`
+- `NieRAutomata.exe`: `0x8B6000`
+- `NieRAutomataCompat.exe`: `0x8AD800`
 
-## 🎯 Development
+## Development
 
-### Building from Source
+### Running Tests
 
 ```bash
-# Clone the repository
 git clone https://github.com/RehanPlayz/NierEOffline.git
 cd NierEOffline
-
-# Run directly
-python NierPatch.py
-
-# Or build executable with PyInstaller
-pip install pyinstaller
-pyinstaller --onefile --name NierPatch NierPatch.py
+python -m unittest discover -s tests -v
 ```
 
-### Contributing
+### Building Standalone Executables (Nuitka)
 
-Contributions are welcome! Please:
+Releases are compiled with [Nuitka](https://nuitka.net/) (matching `.github/workflows/main.yml`):
 
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Add tests if applicable
-5. Submit a pull request
+```bash
+pip install "nuitka>=2.5,<3" zstandard ordered-set
 
-## 📜 Credits
+# Windows (requires MinGW64 — downloaded automatically with --assume-yes-for-downloads)
+python -m nuitka --mode=onefile --mingw64 --assume-yes-for-downloads --remove-output --output-filename=NierPatch.exe NierPatch.py
 
-**Massive thanks to [Lance McDonald](https://twitter.com/manfightdragon)** for discovering this solution and sharing it publicly. His original findings on [X/Twitter](https://x.com/manfightdragon/status/1700780120775291189) made this tool possible.
+# Linux (requires patchelf: sudo apt-get install patchelf)
+python -m nuitka --mode=onefile --assume-yes-for-downloads --remove-output --output-filename=NierPatch NierPatch.py
 
-Lance's work involved:
-- Reverse engineering the game's online connectivity checks
-- Identifying the exact memory locations to patch
-- Sharing the technical details with the community
+# macOS
+python -m nuitka --mode=onefile --assume-yes-for-downloads --remove-output --output-filename=NierPatch NierPatch.py
+```
 
-This tool simply automates the manual hex editing process Lance described, making it accessible to more players.
+## Credits
 
-## ⚖️ License
+- **[Lance McDonald](https://x.com/manfightdragon)** — Original reverse-engineering discovery, patch method (`33 C0 83` -> `B0 01 C3`), and `NieRAutomata.exe` (`0x8B6000`) offset ([original post](https://x.com/manfightdragon/status/1700780120775291189)).
+- **[RehanPlayz](https://github.com/RehanPlayz)** — Located the memory address/offset (`0x8AD800`) for the DirectX 11 compatibility executable (`NieRAutomataCompat.exe`) and created this patching tool.
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+## License
 
-The MIT License allows you to:
-- ✅ Use the software for any purpose
-- ✅ Modify and distribute the software
-- ✅ Include in commercial projects
-- ❌ Hold the authors liable for any damages
+Licensed under the [MIT License](LICENSE).
 
 ---
 
-*"Everything that lives is designed to end."* 
+*"Everything that lives is designed to end."*
