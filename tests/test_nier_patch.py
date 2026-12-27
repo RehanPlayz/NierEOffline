@@ -245,6 +245,67 @@ class TestPatchAndRestore(unittest.TestCase):
         self.assertIn("updated game build", err.getvalue())
         self.assertFalse(NierPatch.NieRPatcher.get_backup_path(dx12).exists())
 
+    def test_patch_nov_2026_steam_build_offset_and_restore(self) -> None:
+        dx12 = build_synthetic_pe64(
+            self.root / "NieRAutomata.exe",
+            0x8B65E0,
+            NierPatch.PatchConfig.ORIGINAL_BYTES,
+            sections=(".text", ".rdata", ".data"),
+        )
+        # Put distinct unrelated bytes at the 2021 offset to ensure it stays untouched.
+        with open(dx12, "r+b") as f:
+            f.seek(0x8B6000)
+            f.write(b"\x11\x22\x33")
+
+        patcher, out, err = self._make_patcher(verbose=True)
+        self.assertTrue(patcher.show_status(self.root))
+        self.assertIn("Nov 2026 Steam build", out.getvalue())
+        self.assertIn("0x8B65E0", out.getvalue())
+
+        self.assertTrue(patcher.patch_all(self.root))
+        self.assertEqual(err.getvalue(), "")
+        with open(dx12, "rb") as f:
+            f.seek(0x8B65E0)
+            self.assertEqual(f.read(3), NierPatch.PatchConfig.NEW_BYTES)
+            f.seek(0x8B6000)
+            self.assertEqual(f.read(3), b"\x11\x22\x33")
+
+        # Idempotent second run
+        self.assertTrue(patcher.patch_all(self.root))
+        self.assertIn("already patched", out.getvalue())
+
+        # Restore back to original
+        self.assertTrue(patcher.restore_all(self.root))
+        with open(dx12, "rb") as f:
+            f.seek(0x8B65E0)
+            self.assertEqual(f.read(3), NierPatch.PatchConfig.ORIGINAL_BYTES)
+
+    def test_ambiguous_multi_offset_match_refuses_to_patch(self) -> None:
+        dx12 = build_synthetic_pe64(
+            self.root / "NieRAutomata.exe",
+            0x8B65E0,
+            NierPatch.PatchConfig.ORIGINAL_BYTES,
+        )
+        with open(dx12, "r+b") as f:
+            f.seek(0x8B6000)
+            f.write(NierPatch.PatchConfig.ORIGINAL_BYTES)
+
+        patcher, _, err = self._make_patcher()
+        self.assertFalse(patcher.patch_all(self.root))
+        self.assertIn("Ambiguous match", err.getvalue())
+        self.assertFalse(NierPatch.NieRPatcher.get_backup_path(dx12).exists())
+
+    def test_compat_unknown_bytes_notes_nov_2026_not_yet_supported(self) -> None:
+        build_synthetic_pe64(
+            self.root / "NieRAutomataCompat.exe",
+            0x8AD800,
+            b"\x90\x90\x90",
+        )
+        patcher, _, err = self._make_patcher()
+        self.assertFalse(patcher.patch_all(self.root))
+        self.assertIn("Nov 2026", err.getvalue())
+        self.assertIn("not yet supported", err.getvalue())
+
     def test_valid_pe_too_short_for_offset(self) -> None:
         build_synthetic_pe64(
             self.root / "NieRAutomata.exe",
@@ -420,7 +481,7 @@ class TestCLIAndStatus(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 NierPatch.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
-        self.assertIn("3.0.0", stdout.getvalue())
+        self.assertIn("3.1.0", stdout.getvalue())
 
     def test_nonexistent_directory_error_shows_path(self) -> None:
         missing = self.root / "does_not_exist"

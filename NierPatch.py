@@ -15,10 +15,10 @@ import stat
 import struct
 import sys
 import tempfile
-from typing import Dict, List, Optional, Sequence, TextIO, Tuple
+from typing import Dict, List, Optional, Sequence, TextIO, Tuple, Union
 
 # Version info
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 __author__ = "RehanPlayz"
 
 _COPY_CHUNK_SIZE = 1024 * 1024  # 1 MiB
@@ -35,17 +35,33 @@ class PatchConfig:
 
     EXECUTABLES: Dict[str, Dict[str, object]] = {
         "NieRAutomata.exe": {
-            "offset": 0x8B6000,
+            "offsets": (
+                (0x8B65E0, "Nov 2026 Steam build"),
+                (0x8B6000, "2021 PC build"),
+            ),
             "description": "DirectX 12 version",
         },
         "NieRAutomataCompat.exe": {
-            "offset": 0x8AD800,
+            "offsets": (
+                (0x8AD800, "2021 PC build"),
+            ),
             "description": "DirectX 11 compatibility version",
         },
     }
 
     ORIGINAL_BYTES = bytes([0x33, 0xC0, 0x83])
     NEW_BYTES = bytes([0xB0, 0x01, 0xC3])
+
+    @classmethod
+    def get_offsets(cls, exe_name: str) -> Tuple[Tuple[int, str], ...]:
+        """Return candidate `(offset, build_label)` pairs for a known executable."""
+        cfg = cls.EXECUTABLES.get(exe_name)
+        if cfg is None:
+            return ()
+        offsets = cfg.get("offsets")
+        if offsets is not None:
+            return tuple(offsets)  # type: ignore[arg-type]
+        return ()
 
     @classmethod
     def resolve_target_name(cls, target: str) -> Optional[str]:
@@ -82,6 +98,8 @@ class PatchCheckResult:
     current_bytes: Optional[bytes] = None
     pe_info: Optional[PEInfo] = None
     detail: Optional[str] = None
+    matched_offset: Optional[int] = None
+    build_label: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -775,8 +793,18 @@ class NieRPatcher:
         self.log(f"Backup created: {backup_path}", force=True)
         return backup_path
 
-    def check_patch_status(self, file_path: Path, offset: int) -> PatchCheckResult:
-        """Inspect PE64 validity, SteamStub presence, and patch bytes at `offset`."""
+    @staticmethod
+    def _normalize_offsets(
+        offset: Union[int, Sequence[Tuple[int, str]]],
+    ) -> Tuple[Tuple[int, str], ...]:
+        if isinstance(offset, int):
+            return ((offset, ""),)
+        return tuple((int(off), str(label)) for off, label in offset)
+
+    def check_patch_status(
+        self, file_path: Path, offset: Union[int, Sequence[Tuple[int, str]]]
+    ) -> PatchCheckResult:
+        """Inspect PE64 validity, SteamStub presence, and patch bytes across candidate offsets."""
         pe_info = inspect_pe64(file_path)
         if not pe_info.is_valid_pe64:
             return PatchCheckResult(
@@ -785,52 +813,90 @@ class NieRPatcher:
                 detail=pe_info.reason,
             )
 
+        candidates = self._normalize_offsets(offset)
         patch_len = len(self.config.ORIGINAL_BYTES)
-        if offset < 0 or offset + patch_len > pe_info.file_size:
+        in_bounds = [
+            (off, label)
+            for off, label in candidates
+            if 0 <= off and off + patch_len <= pe_info.file_size
+        ]
+
+        if not in_bounds:
+            checked = ", ".join(f"0x{off:X}" for off, _ in candidates)
             return PatchCheckResult(
                 status="invalid_offset",
                 pe_info=pe_info,
                 detail=(
-                    f"Offset 0x{offset:X} is outside file bounds "
+                    f"Offset(s) {checked} outside file bounds "
                     f"(file size: {pe_info.file_size} bytes)"
                 ),
             )
 
+        inspected: List[Tuple[int, str, bytes]] = []
         try:
             with open(file_path, "rb") as f:
-                f.seek(offset)
-                current_bytes = f.read(patch_len)
+                for off, label in in_bounds:
+                    f.seek(off)
+                    inspected.append((off, label, f.read(patch_len)))
         except OSError as exc:
             raise PatchError(format_file_error(file_path, "read", exc)) from exc
 
-        if current_bytes == self.config.NEW_BYTES:
+        patched_matches = [item for item in inspected if item[2] == self.config.NEW_BYTES]
+        unpatched_matches = [item for item in inspected if item[2] == self.config.ORIGINAL_BYTES]
+
+        if len(patched_matches) == 1 and not unpatched_matches:
+            matched_off, matched_label, current_bytes = patched_matches[0]
             return PatchCheckResult(
                 status="patched",
                 current_bytes=current_bytes,
                 pe_info=pe_info,
+                matched_offset=matched_off,
+                build_label=matched_label or None,
             )
-        if current_bytes == self.config.ORIGINAL_BYTES:
+
+        if len(unpatched_matches) == 1 and not patched_matches:
+            matched_off, matched_label, current_bytes = unpatched_matches[0]
             return PatchCheckResult(
                 status="unpatched",
                 current_bytes=current_bytes,
                 pe_info=pe_info,
+                matched_offset=matched_off,
+                build_label=matched_label or None,
             )
 
-        found_hex = current_bytes.hex().upper()
+        if len(patched_matches) + len(unpatched_matches) > 1:
+            matched_desc = ", ".join(
+                f"0x{off:X} ({raw.hex().upper()})"
+                for off, _, raw in (patched_matches + unpatched_matches)
+            )
+            return PatchCheckResult(
+                status="unknown",
+                pe_info=pe_info,
+                detail=(
+                    f"Ambiguous match across multiple known offsets ({matched_desc}). "
+                    "Refusing to patch to avoid corrupting the executable."
+                ),
+            )
+
+        found_summary = ", ".join(
+            f"0x{off:X}={raw.hex().upper()}" for off, _, raw in inspected
+        )
         expected_orig = self.config.ORIGINAL_BYTES.hex().upper()
         expected_new = self.config.NEW_BYTES.hex().upper()
+        first_bytes = inspected[0][2]
 
         if pe_info.has_steamstub:
             exe_name = file_path.name
             unpacked_name = f"{exe_name}.unpacked.exe"
             return PatchCheckResult(
                 status="steamstub",
-                current_bytes=current_bytes,
+                current_bytes=first_bytes,
                 pe_info=pe_info,
                 detail=(
                     f"{exe_name} is packed with SteamStub DRM (.bind section detected; "
-                    f"found {found_hex} at 0x{offset:X}).\n"
-                    "How to unpack before patching:\n"
+                    f"checked {found_summary}).\n"
+                    "How to unpack before patching (or update to the Nov 2026 Steam build, "
+                    "which removed SteamStub):\n"
                     "  1. Download Steamless: https://github.com/atom0s/Steamless/releases\n"
                     f"  2. Run Steamless and unpack {exe_name} "
                     f"(this creates {unpacked_name} in the same folder).\n"
@@ -840,19 +906,29 @@ class NieRPatcher:
                 ),
             )
 
+        extra_note = ""
+        if file_path.name.lower() == "nierautomatacompat.exe":
+            extra_note = (
+                " Note: the Nov 2026 Steam build offset for NieRAutomataCompat.exe "
+                "is not yet supported (may be added in a future update)."
+            )
+
         return PatchCheckResult(
             status="unknown",
-            current_bytes=current_bytes,
+            current_bytes=first_bytes,
             pe_info=pe_info,
             detail=(
-                f"Unexpected bytes at offset 0x{offset:X} "
-                f"(expected {expected_orig} or {expected_new}, found {found_hex}). "
-                "This may be an unsupported or updated game build (e.g., newer Steam updates)."
+                f"Unexpected bytes at {found_summary} "
+                f"(expected {expected_orig} or {expected_new}). "
+                "This may be an unsupported or updated game build."
+                f"{extra_note}"
             ),
         )
 
-    def apply_patch(self, file_path: Path, offset: int) -> str:
-        """Apply the patch to `file_path` at `offset`.
+    def apply_patch(
+        self, file_path: Path, offset: Union[int, Sequence[Tuple[int, str]]]
+    ) -> str:
+        """Apply the patch to `file_path` at the matching offset.
 
         Returns one of: `"patched"`, `"already_patched"`, `"dry_run"`.
         Raises `PatchError` on any validation or I/O error.
@@ -860,24 +936,28 @@ class NieRPatcher:
         result = self.check_patch_status(file_path, offset)
 
         if result.status == "patched":
-            self.log(f"{file_path.name} is already patched", force=True)
+            build_info = f" ({result.build_label})" if result.build_label else ""
+            self.log(f"{file_path.name}{build_info} is already patched", force=True)
             return "already_patched"
         if result.status == "invalid_pe":
             raise PatchError(
                 f"{file_path.name} is not a valid 64-bit Windows executable ({result.detail})"
             )
         if result.status == "invalid_offset":
-            raise PatchError(result.detail or f"Offset 0x{offset:X} is outside file bounds")
-        if result.status in ("steamstub", "unknown"):
+            raise PatchError(result.detail or "Patch offset is outside file bounds")
+        if result.status in ("steamstub", "unknown") or result.matched_offset is None:
             raise PatchError(result.detail or f"Cannot patch {file_path.name}: {result.status}")
+
+        target_offset = result.matched_offset
+        build_prefix = f"{result.build_label}, " if result.build_label else ""
 
         # Create (or validate existing) backup before modifying the binary.
         self.create_backup(file_path)
 
         if self.dry_run:
             self.log(
-                f"[DRY RUN] Would patch {file_path.name} at offset 0x{offset:X} "
-                f"({self.config.ORIGINAL_BYTES.hex().upper()} -> "
+                f"[DRY RUN] Would patch {file_path.name} ({build_prefix}offset 0x{target_offset:X}: "
+                f"{self.config.ORIGINAL_BYTES.hex().upper()} -> "
                 f"{self.config.NEW_BYTES.hex().upper()})",
                 force=True,
             )
@@ -885,13 +965,13 @@ class NieRPatcher:
 
         try:
             with open(file_path, "r+b") as f:
-                f.seek(offset)
+                f.seek(target_offset)
                 current = f.read(len(self.config.ORIGINAL_BYTES))
                 if current != self.config.ORIGINAL_BYTES:
                     raise PatchError(
-                        f"File contents changed unexpectedly before write at offset 0x{offset:X}"
+                        f"File contents changed unexpectedly before write at offset 0x{target_offset:X}"
                     )
-                f.seek(offset)
+                f.seek(target_offset)
                 written = f.write(self.config.NEW_BYTES)
                 if written != len(self.config.NEW_BYTES):
                     raise PatchError("Incomplete write while applying patch")
@@ -902,10 +982,11 @@ class NieRPatcher:
         except OSError as exc:
             raise PatchError(format_file_error(file_path, "patch", exc)) from exc
 
-        verify = self.check_patch_status(file_path, offset)
+        verify = self.check_patch_status(file_path, target_offset)
         if verify.status == "patched":
             self.log(
-                f"Patch applied and verified for {file_path.name} (offset 0x{offset:X})",
+                f"Patch applied and verified for {file_path.name} "
+                f"({build_prefix}offset 0x{target_offset:X})",
                 force=True,
             )
             return "patched"
@@ -913,7 +994,7 @@ class NieRPatcher:
         # Best-effort rollback if verification failed unexpectedly.
         try:
             with open(file_path, "r+b") as f:
-                f.seek(offset)
+                f.seek(target_offset)
                 f.write(self.config.ORIGINAL_BYTES)
                 f.flush()
                 os.fsync(f.fileno())
@@ -925,7 +1006,9 @@ class NieRPatcher:
         )
 
     def restore_backup(
-        self, file_path: Path, offset: Optional[int] = None
+        self,
+        file_path: Path,
+        offset: Optional[Union[int, Sequence[Tuple[int, str]]]] = None,
     ) -> bool:
         """Validate `.bak` and restore `file_path` from it."""
         backup_path = self.get_backup_path(file_path)
@@ -951,9 +1034,9 @@ class NieRPatcher:
             return False
 
         if offset is None:
-            exe_cfg = self.config.EXECUTABLES.get(file_path.name)
-            if exe_cfg is not None:
-                offset = int(exe_cfg["offset"])  # type: ignore[arg-type]
+            resolved_offsets = self.config.get_offsets(file_path.name)
+            if resolved_offsets:
+                offset = resolved_offsets
 
         if offset is not None:
             try:
@@ -1055,7 +1138,7 @@ class NieRPatcher:
         had_error = False
         for exe_name, exe_path in targets.items():
             info = self.config.EXECUTABLES[exe_name]
-            offset = int(info["offset"])  # type: ignore[arg-type]
+            offsets = self.config.get_offsets(exe_name)
             description = str(info["description"])
             backup_path = self.get_backup_path(exe_path)
             backup_label = self._describe_backup(backup_path)
@@ -1070,7 +1153,7 @@ class NieRPatcher:
                 continue
 
             try:
-                res = self.check_patch_status(exe_path, offset)
+                res = self.check_patch_status(exe_path, offsets)
             except PatchError as exc:
                 had_error = True
                 icon = self.ui.style(self.ui.icon("error"), self.ui.RED)
@@ -1092,16 +1175,23 @@ class NieRPatcher:
             icon_key, color = status_styles.get(res.status, ("info", ""))
             icon = self.ui.style(self.ui.icon(icon_key), color)
             status_text = self.ui.style(res.status.upper(), color, self.ui.BOLD)
+            build_suffix = f", {res.build_label}" if res.build_label else ""
 
             self.ui.write(
-                f"  {icon} {exe_name} ({description}): {status_text}  [Backup: {backup_label}]"
+                f"  {icon} {exe_name} ({description}{build_suffix}): "
+                f"{status_text}  [Backup: {backup_label}]"
             )
             if res.detail:
                 for line in res.detail.splitlines():
                     self.ui.write(f"      {line}")
             if self.verbose and res.current_bytes is not None:
+                shown_offset = (
+                    f"0x{res.matched_offset:X}"
+                    if res.matched_offset is not None
+                    else ", ".join(f"0x{off:X}" for off, _ in offsets)
+                )
                 self.ui.write(
-                    f"      Offset: 0x{offset:X} | Bytes: {res.current_bytes.hex().upper()}"
+                    f"      Offset: {shown_offset} | Bytes: {res.current_bytes.hex().upper()}"
                 )
 
         return not had_error
@@ -1161,8 +1251,8 @@ class NieRPatcher:
         for exe_name, exe_path in found_exes.items():
             try:
                 self.log(f"Processing {exe_name}...", force=True)
-                offset = int(self.config.EXECUTABLES[exe_name]["offset"])  # type: ignore[arg-type]
-                outcome = self.apply_patch(exe_path, offset)
+                offsets = self.config.get_offsets(exe_name)
+                outcome = self.apply_patch(exe_path, offsets)
                 if outcome == "patched":
                     patched_count += 1
                 elif outcome == "already_patched":
@@ -1243,8 +1333,8 @@ class NieRPatcher:
         success_count = 0
         failed_count = 0
         for exe_name, exe_path in targets.items():
-            offset = int(self.config.EXECUTABLES[exe_name]["offset"])  # type: ignore[arg-type]
-            if self.restore_backup(exe_path, offset=offset):
+            offsets = self.config.get_offsets(exe_name)
+            if self.restore_backup(exe_path, offset=offsets):
                 success_count += 1
             else:
                 failed_count += 1

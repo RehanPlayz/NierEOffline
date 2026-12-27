@@ -20,15 +20,15 @@ NieR: Automata's true ending (Ending E) normally checks for an online connection
 
 ## Supported Executables
 
-| File | Version | File Offset |
-|---|---|---|
-| `NieRAutomata.exe` | DirectX 12 | `0x8B6000` |
-| `NieRAutomataCompat.exe` | DirectX 11 Compatibility | `0x8AD800` |
+| File | Version | Game Build | File Offset |
+|---|---|---|---|
+| `NieRAutomata.exe` | DirectX 12 | Nov 2026 Steam build | `0x8B65E0` |
+| `NieRAutomata.exe` | DirectX 12 | 2021 PC / Steam `v1.02` build | `0x8B6000` |
+| `NieRAutomataCompat.exe` | DirectX 11 Compatibility | 2021 PC / Steam `v1.02` build | `0x8AD800` |
 
 > **Game Version & SteamStub DRM Note:**
-> - These hardcoded offsets target the **2021 Steam / PC build** (`v1.02`).
-> - On unmodified Steam `v1.02` installs, `NieRAutomata.exe` is wrapped in Valve's **SteamStub** DRM (a `.bind` PE section that encrypts code on disk). Static byte patching requires unpacking the executable with [Steamless](https://github.com/atom0s/Steamless) first. If SteamStub is detected, this tool safely refuses to modify the file and alerts you.
-> - The **November 2026 Steam update** is currently **untested** and will be verified later. If its offsets differ from the 2021 build, the tool safely refuses to patch and leaves your files untouched.
+> - **Nov 2026 Steam update**: Supported for `NieRAutomata.exe` (`0x8B65E0`). This update removed all DRM including SteamStub, so **Steamless is no longer required**. Support for the Nov 2026 `NieRAutomataCompat.exe` build is not yet added (may be added in a future update).
+> - **2021 Steam `v1.02` build**: Supported for both `NieRAutomata.exe` (`0x8B6000`) and `NieRAutomataCompat.exe` (`0x8AD800`). On unmodified Steam `v1.02` installs, `NieRAutomata.exe` is wrapped in Valve's **SteamStub** DRM (a `.bind` PE section) and must be unpacked with [Steamless](https://github.com/atom0s/Steamless) first — or you can update the game on Steam to the Nov 2026 DRM-free build. If SteamStub is detected, this tool safely refuses to modify the file and prints step-by-step instructions.
 
 ## Quick Start
 
@@ -115,13 +115,14 @@ python NierPatch.py --interactive
 ## Troubleshooting
 
 **Executable appears packed with SteamStub DRM (`.bind` section detected)**
-1. Download [Steamless](https://github.com/atom0s/Steamless/releases).
-2. Extract and run Steamless, then select `NieRAutomata.exe` to unpack it (this creates `NieRAutomata.exe.unpacked.exe` in the same folder).
-3. Back up or move the original `NieRAutomata.exe`, then rename `NieRAutomata.exe.unpacked.exe` to `NieRAutomata.exe`.
-4. Run this patcher again to apply the offline Ending E patch.
+- Either update the game on Steam to the **Nov 2026 build** (which removed SteamStub DRM completely), or unpack your Steam `v1.02` executable with Steamless:
+  1. Download [Steamless](https://github.com/atom0s/Steamless/releases).
+  2. Extract and run Steamless, then select `NieRAutomata.exe` to unpack it (this creates `NieRAutomata.exe.unpacked.exe` in the same folder).
+  3. Back up or move the original `NieRAutomata.exe`, then rename `NieRAutomata.exe.unpacked.exe` to `NieRAutomata.exe`.
+  4. Run this patcher again to apply the offline Ending E patch.
 
-**Unexpected bytes at offset `0x8B6000` / `0x8AD800`**
-- Your executable does not match the expected 2021 PC build (for example, an untested newer Steam update such as the November 2026 build, or an already-modified binary). The tool intentionally aborts without changing your files.
+**Unexpected bytes at offset `0x8B65E0` / `0x8B6000` / `0x8AD800`**
+- Your executable does not match a supported build (for example, the Nov 2026 `NieRAutomataCompat.exe` build, which is not yet supported, or another modified/newer binary). The tool intentionally aborts without changing your files.
 
 **File is in use / Permission denied**
 - Close NieR: Automata (and Steam / any mod launchers) completely before patching or restoring.
@@ -160,8 +161,8 @@ The patch overwrites the beginning of the online-check function so it unconditio
 
 ### File Offsets
 
-- `NieRAutomata.exe`: `0x8B6000`
-- `NieRAutomataCompat.exe`: `0x8AD800`
+- `NieRAutomata.exe`: `0x8B65E0` (Nov 2026 Steam build) / `0x8B6000` (2021 PC build)
+- `NieRAutomataCompat.exe`: `0x8AD800` (2021 PC build; Nov 2026 build not yet added)
 
 ## Development
 
@@ -192,7 +193,7 @@ python -m nuitka --mode=onefile --assume-yes-for-downloads --remove-output --out
 
 ## Credits
 
-- **[Lance McDonald](https://x.com/manfightdragon)** — Original reverse-engineering discovery, patch method (`33 C0 83` -> `B0 01 C3`), and `NieRAutomata.exe` (`0x8B6000`) offset ([original post](https://x.com/manfightdragon/status/1700780120775291189)).
+- **[Lance McDonald](https://x.com/manfightdragon)** — Original reverse-engineering discovery, patch method (`33 C0 83` -> `B0 01 C3`), and `NieRAutomata.exe` offsets: `0x8B6000` for the 2021 build ([original post](https://x.com/manfightdragon/status/1700780120775291189)) and `0x8B65E0` for the Nov 2026 Steam update ([update post](https://x.com/manfightdragon/status/2119697500693238178)).
 - **[RehanPlayz](https://github.com/RehanPlayz)** — Located the memory address/offset (`0x8AD800`) for the DirectX 11 compatibility executable (`NieRAutomataCompat.exe`) and created this patching tool.
 
 ## License
