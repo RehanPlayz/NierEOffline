@@ -129,17 +129,17 @@ def supports_unicode(stream: Optional[TextIO] = None) -> bool:
         return False
 
 
-def _enable_windows_vt100() -> bool:
-    """Attempt to enable ANSI/VT100 processing on Windows stdout."""
+def _enable_windows_vt100(stream: Optional[TextIO] = None) -> bool:
+    """Attempt to enable ANSI/VT100 processing on Windows stdout/stderr."""
     if sys.platform != "win32":
         return True
     try:
         import ctypes
 
         kernel32 = ctypes.windll.kernel32
-        std_output_handle = -11
+        std_handle = -12 if stream is sys.stderr else -11
         enable_vt = 0x0004
-        handle = kernel32.GetStdHandle(std_output_handle)
+        handle = kernel32.GetStdHandle(std_handle)
         if handle in (0, -1):
             return False
         mode = ctypes.c_uint32()
@@ -167,7 +167,7 @@ def supports_color(stream: Optional[TextIO] = None) -> bool:
     if sys.platform == "win32":
         if os.environ.get("WT_SESSION") or os.environ.get("ANSICON"):
             return True
-        return _enable_windows_vt100()
+        return _enable_windows_vt100(target)
     return True
 
 
@@ -317,16 +317,27 @@ def inspect_pe64(file_path: Path) -> PEInfo:
 
             sections: List[str] = []
             section_table_offset = opt_header_offset + opt_header_size
+            full_section_table_size = num_sections * _PE_SECTION_HEADER_SIZE
+            if section_table_offset + full_section_table_size > file_size:
+                return PEInfo(
+                    False,
+                    "Truncated PE section table",
+                    file_size=file_size,
+                )
             capped_sections = min(num_sections, _MAX_PE_SECTIONS)
             section_table_size = capped_sections * _PE_SECTION_HEADER_SIZE
-            if section_table_offset + section_table_size <= file_size:
+            if section_table_size > 0:
                 f.seek(section_table_offset)
                 raw_sections = f.read(section_table_size)
+                if len(raw_sections) < section_table_size:
+                    return PEInfo(
+                        False,
+                        "Truncated PE section table",
+                        file_size=file_size,
+                    )
                 for idx in range(capped_sections):
                     start = idx * _PE_SECTION_HEADER_SIZE
                     name_bytes = raw_sections[start : start + 8]
-                    if len(name_bytes) < 8:
-                        break
                     name = name_bytes.split(b"\x00", 1)[0].decode("ascii", errors="replace")
                     sections.append(name)
 
@@ -395,22 +406,41 @@ def atomic_copy_file(src: Path, dst: Path) -> None:
     """Atomically copy `src` to `dst` using a temp file in `dst.parent` + os.replace()."""
     tmp_path: Optional[Path] = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=str(dst.parent),
-            prefix=f".{dst.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
+        try:
+            src_file = open(src, "rb")
+        except OSError as exc:
+            raise PatchError(format_file_error(src, "read", exc)) from exc
+
+        with src_file:
+            try:
+                tmp_file = tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=str(dst.parent),
+                    prefix=f".{dst.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                )
+            except OSError as exc:
+                raise PatchError(format_file_error(dst, "write", exc)) from exc
+
             tmp_path = Path(tmp_file.name)
-            with open(src, "rb") as src_file:
+            with tmp_file:
                 while True:
-                    chunk = src_file.read(_COPY_CHUNK_SIZE)
+                    try:
+                        chunk = src_file.read(_COPY_CHUNK_SIZE)
+                    except OSError as exc:
+                        raise PatchError(format_file_error(src, "read", exc)) from exc
                     if not chunk:
                         break
-                    tmp_file.write(chunk)
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
+                    try:
+                        tmp_file.write(chunk)
+                    except OSError as exc:
+                        raise PatchError(format_file_error(dst, "write", exc)) from exc
+                try:
+                    tmp_file.flush()
+                    os.fsync(tmp_file.fileno())
+                except OSError as exc:
+                    raise PatchError(format_file_error(dst, "write", exc)) from exc
 
         try:
             shutil.copystat(src, tmp_path)
@@ -418,10 +448,11 @@ def atomic_copy_file(src: Path, dst: Path) -> None:
             # Metadata preservation is best-effort on restricted filesystems.
             pass
 
-        os.replace(tmp_path, dst)
+        try:
+            os.replace(tmp_path, dst)
+        except OSError as exc:
+            raise PatchError(format_file_error(dst, "write", exc)) from exc
         tmp_path = None
-    except OSError as exc:
-        raise PatchError(format_file_error(dst, "write", exc)) from exc
     finally:
         if tmp_path is not None and tmp_path.exists():
             try:
@@ -683,6 +714,7 @@ class NieRPatcher:
     ) -> Tuple[Optional[Path], str, List[Path]]:
         """Resolve game directory: explicit -> CWD -> tool dir -> Steam libraries."""
         if directory is not None:
+            directory = directory.expanduser()
             if not directory.exists():
                 raise PatchError(f"Directory does not exist: {directory}")
             if not directory.is_dir():
@@ -736,7 +768,7 @@ class NieRPatcher:
         for exe_name in self.config.EXECUTABLES:
             exe_path = directory / exe_name
             backup_path = self.get_backup_path(exe_path)
-            if backup_path.exists():
+            if backup_path.exists() or backup_path.is_symlink():
                 found[exe_name] = exe_path
         return found
 
@@ -1013,6 +1045,9 @@ class NieRPatcher:
         """Validate `.bak` and restore `file_path` from it."""
         backup_path = self.get_backup_path(file_path)
 
+        if backup_path.is_symlink() and not backup_path.exists():
+            self.error(f"Backup is a broken symlink: {backup_path}")
+            return False
         if not backup_path.exists():
             self.error(f"Backup not found: {backup_path}")
             return False
@@ -1114,7 +1149,7 @@ class NieRPatcher:
         if canonical_target is not None:
             exe_path = resolved_dir / canonical_target
             bak_path = self.get_backup_path(exe_path)
-            if not exe_path.is_file() and not bak_path.exists():
+            if not exe_path.is_file() and not (bak_path.exists() or bak_path.is_symlink()):
                 self.error(
                     f"Target '{canonical_target}' (and its backup) not found in: {resolved_dir}"
                 )
@@ -1124,7 +1159,8 @@ class NieRPatcher:
             targets = {}
             for exe_name in self.config.EXECUTABLES:
                 exe_path = resolved_dir / exe_name
-                if exe_path.is_file() or self.get_backup_path(exe_path).exists():
+                bak_path = self.get_backup_path(exe_path)
+                if exe_path.is_file() or bak_path.exists() or bak_path.is_symlink():
                     targets[exe_name] = exe_path
 
         if not targets:
@@ -1149,7 +1185,15 @@ class NieRPatcher:
                 self.ui.write(
                     f"  {icon} {exe_name} ({description}): {label}  [Backup: {backup_label}]"
                 )
-                self.ui.write("      Executable is missing; run --restore to recover from backup.")
+                if backup_label == "valid":
+                    self.ui.write(
+                        "      Executable is missing; run --restore to recover from backup."
+                    )
+                else:
+                    self.ui.write(
+                        "      Executable is missing and backup is not usable; "
+                        "verify game files via Steam to recover."
+                    )
                 continue
 
             try:
@@ -1197,6 +1241,8 @@ class NieRPatcher:
         return not had_error
 
     def _describe_backup(self, backup_path: Path) -> str:
+        if backup_path.is_symlink() and not backup_path.exists():
+            return "broken symlink"
         if not backup_path.exists():
             return "none"
         if not backup_path.is_file():
@@ -1397,6 +1443,14 @@ def run_interactive_menu(
 ) -> int:
     """Run a simple interactive menu showing live executable status."""
     ui = patcher.ui
+    try:
+        patcher._validate_target(target_exe)
+    except PatchError as exc:
+        patcher.error(str(exc))
+        if pause_on_exit:
+            _pause_for_exit(ui)
+        return 1
+
     current_dir = initial_directory
     explicit_exit = False
 
@@ -1441,13 +1495,14 @@ def run_interactive_menu(
             ui.write("\nExiting.")
             break
 
+        action_dir = current_dir if current_dir is not None else resolved_dir
         choice = choice.strip().lower()
         if choice in ("1", "p", "patch"):
             ui.write("")
-            patcher.patch_all(current_dir, target_exe=target_exe)
+            patcher.patch_all(action_dir, target_exe=target_exe)
         elif choice in ("2", "r", "restore"):
             ui.write("")
-            patcher.restore_all(current_dir, target_exe=target_exe)
+            patcher.restore_all(action_dir, target_exe=target_exe)
         elif choice in ("3", "s", "status", "refresh"):
             continue
         elif choice in ("4", "d", "dir", "directory"):
@@ -1459,7 +1514,7 @@ def run_interactive_menu(
                 current_dir = None
                 ui.write("Reset to automatic directory detection.")
             else:
-                candidate = Path(cleaned)
+                candidate = Path(cleaned).expanduser()
                 if candidate.is_dir():
                     current_dir = candidate.resolve()
                 else:
