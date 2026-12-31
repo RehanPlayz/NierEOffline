@@ -163,6 +163,34 @@ class TestPEInspection(unittest.TestCase):
         self.assertFalse(info.is_valid_pe64)
         self.assertIn("32-bit", info.reason or "")
 
+    def test_truncated_section_table_rejected_and_refused_by_restore(self) -> None:
+        dx12 = build_synthetic_pe64(
+            self.root / "NieRAutomata.exe",
+            0x8B6000,
+            NierPatch.PatchConfig.NEW_BYTES,
+        )
+        bak = NierPatch.NieRPatcher.get_backup_path(dx12)
+        build_synthetic_pe64(
+            bak,
+            0x8B6000,
+            NierPatch.PatchConfig.ORIGINAL_BYTES,
+            sections=(".text", ".rdata", ".bind"),
+        )
+        # Truncate inside the 3-section header table (0x80 + 24 + 0xF0 = 0x188; full table ends at 0x200)
+        with open(bak, "r+b") as f:
+            f.truncate(0x188 + 60)
+
+        info = NierPatch.inspect_pe64(bak)
+        self.assertFalse(info.is_valid_pe64)
+        self.assertIn("section table", (info.reason or "").lower())
+
+        out = io.StringIO()
+        err = io.StringIO()
+        patcher = NierPatch.NieRPatcher(ui=NierPatch.ConsoleUI(stdout=out, stderr=err))
+        self.assertFalse(patcher.restore_all(self.root))
+        self.assertIn("Refusing to restore", err.getvalue())
+        self.assertEqual(patcher.check_patch_status(dx12, 0x8B6000).status, "patched")
+
 
 class TestPatchAndRestore(unittest.TestCase):
     def setUp(self) -> None:
@@ -909,6 +937,119 @@ class TestErrorFormattingAndInteractive(unittest.TestCase):
             self.assertEqual(list(self.root.glob("*.tmp")), [])
         finally:
             os.chmod(src, stat.S_IREAD | stat.S_IWRITE)
+
+    def test_atomic_copy_file_reports_source_read_error_without_temp_file(self) -> None:
+        missing_src = self.root / "missing.exe"
+        dst = self.root / "missing.exe.bak"
+        with self.assertRaises(NierPatch.PatchError) as ctx:
+            NierPatch.atomic_copy_file(missing_src, dst)
+        msg = str(ctx.exception)
+        self.assertIn(f"Failed to read '{missing_src}'", msg)
+        self.assertNotIn("Failed to write", msg)
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+    def test_interactive_menu_does_not_patch_different_dir_when_displayed_dir_only_has_backup(
+        self,
+    ) -> None:
+        cwd_dir = (self.root / "cwd_backup_only").resolve()
+        tool_dir = (self.root / "tool_game_dir").resolve()
+        cwd_dir.mkdir()
+        tool_dir.mkdir()
+        build_synthetic_pe64(
+            cwd_dir / "NieRAutomata.exe.bak",
+            0x8B6000,
+            NierPatch.PatchConfig.ORIGINAL_BYTES,
+        )
+        other_exe = build_synthetic_pe64(
+            tool_dir / "NieRAutomata.exe",
+            0x8B6000,
+            NierPatch.PatchConfig.ORIGINAL_BYTES,
+        )
+
+        out = io.StringIO()
+        err = io.StringIO()
+        patcher = NierPatch.NieRPatcher(ui=NierPatch.ConsoleUI(stdout=out, stderr=err))
+
+        inputs = iter(["1", "5"])
+        with mock.patch.object(Path, "cwd", return_value=cwd_dir):
+            with mock.patch.object(NierPatch, "get_tool_directory", return_value=tool_dir):
+                with mock.patch("builtins.input", side_effect=lambda _: next(inputs)):
+                    rc = NierPatch.run_interactive_menu(
+                        patcher, initial_directory=None, pause_on_exit=False
+                    )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(patcher.check_patch_status(other_exe, 0x8B6000).status, "unpatched")
+        self.assertIn("No NieR: Automata executables found", err.getvalue())
+
+    def test_interactive_menu_rejects_invalid_target_upfront(self) -> None:
+        out = io.StringIO()
+        err = io.StringIO()
+        patcher = NierPatch.NieRPatcher(ui=NierPatch.ConsoleUI(stdout=out, stderr=err))
+        with mock.patch("builtins.input", side_effect=AssertionError("should not prompt")):
+            rc = NierPatch.run_interactive_menu(
+                patcher, initial_directory=self.root, target_exe="Invalid.exe", pause_on_exit=False
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("Unsupported executable target", err.getvalue())
+
+    def test_resolve_directory_expands_tilde(self) -> None:
+        fake_home = (self.root / "home_dir").resolve()
+        game_dir = fake_home / "NieRAutomata"
+        game_dir.mkdir(parents=True)
+        patcher = NierPatch.NieRPatcher(
+            ui=NierPatch.ConsoleUI(stdout=io.StringIO(), stderr=io.StringIO())
+        )
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}):
+            resolved, source, _ = patcher.resolve_directory(Path("~/NieRAutomata"))
+        self.assertEqual(resolved, game_dir)
+        self.assertEqual(source, "specified directory")
+
+    def test_broken_symlink_backup_reported_consistently(self) -> None:
+        dx12 = build_synthetic_pe64(
+            self.root / "NieRAutomata.exe",
+            0x8B6000,
+            NierPatch.PatchConfig.ORIGINAL_BYTES,
+        )
+        bak = NierPatch.NieRPatcher.get_backup_path(dx12)
+        out = io.StringIO()
+        err = io.StringIO()
+        patcher = NierPatch.NieRPatcher(ui=NierPatch.ConsoleUI(stdout=out, stderr=err))
+
+        created_real_symlink = False
+        try:
+            bak.symlink_to(self.root / "deleted_target.bak")
+            created_real_symlink = True
+        except (OSError, NotImplementedError):
+            pass
+
+        if created_real_symlink:
+            self.assertEqual(patcher._describe_backup(bak), "broken symlink")
+            self.assertFalse(patcher.restore_backup(dx12))
+            self.assertIn("broken symlink", err.getvalue())
+        else:
+            with mock.patch.object(Path, "is_symlink", return_value=True):
+                with mock.patch.object(Path, "exists", return_value=False):
+                    self.assertEqual(patcher._describe_backup(bak), "broken symlink")
+                    self.assertFalse(patcher.restore_backup(dx12))
+                    self.assertIn("broken symlink", err.getvalue())
+
+    def test_windows_vt100_uses_stderr_handle_for_stderr(self) -> None:
+        fake_kernel32 = mock.Mock()
+        fake_kernel32.GetStdHandle.return_value = 42
+        fake_kernel32.GetConsoleMode.return_value = 1
+        fake_kernel32.SetConsoleMode.return_value = 1
+        fake_ctypes = mock.MagicMock()
+        fake_ctypes.windll.kernel32 = fake_kernel32
+        fake_ctypes.c_uint32.return_value = types.SimpleNamespace(value=0)
+
+        with mock.patch.object(sys, "platform", "win32"):
+            with mock.patch.dict(sys.modules, {"ctypes": fake_ctypes}):
+                self.assertTrue(NierPatch._enable_windows_vt100(sys.stdout))
+                self.assertTrue(NierPatch._enable_windows_vt100(sys.stderr))
+
+        handles = [call.args[0] for call in fake_kernel32.GetStdHandle.call_args_list]
+        self.assertEqual(handles, [-11, -12])
 
 
 if __name__ == "__main__":
